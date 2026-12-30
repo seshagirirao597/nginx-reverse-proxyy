@@ -1,0 +1,121 @@
+name: Publish and deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    outputs:
+      mobile-image: ${{ steps.images.outputs.mobile }}
+      bank-image: ${{ steps.images.outputs.bank }}
+      nginx-image: ${{ steps.images.outputs.nginx }}
+      mobile-latest: ${{ steps.images.outputs.mobile_latest }}
+      bank-latest: ${{ steps.images.outputs.bank_latest }}
+      nginx-latest: ${{ steps.images.outputs.nginx_latest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set image names
+        id: images
+        run: |
+          prefix="${IMAGE_PREFIX,,}"
+          echo "mobile=${prefix}-mobile:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "bank=${prefix}-bank:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "nginx=${prefix}-nginx:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "mobile_latest=${prefix}-mobile:latest" >> "$GITHUB_OUTPUT"
+          echo "bank_latest=${prefix}-bank:latest" >> "$GITHUB_OUTPUT"
+          echo "nginx_latest=${prefix}-nginx:latest" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push mobile
+        uses: docker/build-push-action@v6
+        with:
+          context: ./mobile
+          push: true
+          tags: |
+            ${{ steps.images.outputs.mobile }}
+            ${{ steps.images.outputs.mobile_latest }}
+
+      - name: Build and push bank
+        uses: docker/build-push-action@v6
+        with:
+          context: ./bank
+          push: true
+          tags: |
+            ${{ steps.images.outputs.bank }}
+            ${{ steps.images.outputs.bank_latest }}
+
+      - name: Build and push nginx ingress
+        uses: docker/build-push-action@v6
+        with:
+          context: ./nginx
+          push: true
+          tags: |
+            ${{ steps.images.outputs.nginx }}
+            ${{ steps.images.outputs.nginx_latest }}
+
+  deploy:
+    needs: publish
+    if: ${{ github.event_name == 'workflow_dispatch' && secrets.DEPLOY_HOST != '' && secrets.DEPLOY_USER != '' && secrets.DEPLOY_SSH_KEY != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install SSH key
+        uses: shimataro/ssh-key-action@v2
+        with:
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          known_hosts: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+
+      - name: Copy compose configuration
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          target="${DEPLOY_USER}@${DEPLOY_HOST}"
+          path="${DEPLOY_PATH:-/opt/nginx-reverse-proxy}"
+          ssh -p "${DEPLOY_PORT:-22}" "$target" "mkdir -p '$path'"
+          scp -P "${DEPLOY_PORT:-22}" docker-compose.yml "$target:$path/docker-compose.yml"
+
+      - name: Deploy ingress
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          MOBILE_IMAGE: ${{ needs.publish.outputs.mobile-image }}
+          BANK_IMAGE: ${{ needs.publish.outputs.bank-image }}
+          NGINX_IMAGE: ${{ needs.publish.outputs.nginx-image }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          target="${DEPLOY_USER}@${DEPLOY_HOST}"
+          path="${DEPLOY_PATH:-/opt/nginx-reverse-proxy}"
+          ssh -p "${DEPLOY_PORT:-22}" "$target" "
+            printf '%s' '$GHCR_TOKEN' | docker login ghcr.io -u '$GHCR_USER' --password-stdin &&
+            cd '$path' &&
+            MOBILE_IMAGE='$MOBILE_IMAGE' BANK_IMAGE='$BANK_IMAGE' NGINX_IMAGE='$NGINX_IMAGE' docker compose pull &&
+            MOBILE_IMAGE='$MOBILE_IMAGE' BANK_IMAGE='$BANK_IMAGE' NGINX_IMAGE='$NGINX_IMAGE' docker compose up -d --remove-orphans
+          "

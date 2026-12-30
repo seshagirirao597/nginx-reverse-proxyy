@@ -1,0 +1,23 @@
+services:
+  mobile:
+    image: ${MOBILE_IMAGE:-nginx-reverse-proxyy-mobile:local}
+    build:
+      context: ./mobile
+    restart: unless-stopped
+
+  bank:
+    image: ${BANK_IMAGE:-nginx-reverse-proxyy-bank:local}
+    build:
+      context: ./bank
+    restart: unless-stopped
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx-reverse-proxyy-nginx:local}
+    build:
+      context: ./nginx
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      - mobile
+      - bank
+    restart: unless-stopped

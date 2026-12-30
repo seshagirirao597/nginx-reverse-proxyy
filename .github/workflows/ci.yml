@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate compose configuration
+        run: docker compose config --quiet
+
+      - name: Build application images
+        run: docker compose build
+
+      - name: Smoke test ingress
+        run: |
+          docker compose up -d
+          for i in $(seq 1 20); do
+            if curl --fail --silent --show-error http://localhost:8080/bank/ >/dev/null &&
+               curl --fail --silent --show-error http://localhost:8080/mobile/ >/dev/null &&
+               docker compose exec -T nginx nginx -t; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
